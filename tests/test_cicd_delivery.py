@@ -2,6 +2,9 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -12,6 +15,82 @@ _spec = importlib.util.spec_from_file_location(
 )
 delivery = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(delivery)
+
+
+@pytest.mark.parametrize("phase", ["Plan", "Apply"])
+def test_bootstrap_runner_generates_valid_backend_and_preserves_arguments(tmp_path, phase):
+    pwsh, terraform = shutil.which("pwsh"), shutil.which("terraform")
+    if not pwsh or not terraform:
+        pytest.skip("Bootstrap backend integration requires PowerShell and Terraform")
+    module = tmp_path / "infrastructure" / "terraform" / "bootstrap"
+    module.mkdir(parents=True)
+    inputs = tmp_path / "inputs.json"
+    inputs.write_text(json.dumps({"deployment_principal_object_id": "deployment-principal"}))
+    script = Path(__file__).parents[1] / "scripts" / "cicd" / "Invoke-Terraform.ps1"
+    harness = r"""
+$ErrorActionPreference = 'Stop'
+function az {
+    $global:LASTEXITCODE = 0
+    switch ($args[0]) {
+        'account' {
+            @{
+                id = '910ebf13-1058-405d-b6cf-eda03e5288d1'
+                tenantId = '35acf02c-4b87-4ae6-9221-ff5cafd430b4'
+            } | ConvertTo-Json
+        }
+        'ad' { 'deployment-principal' }
+        'group' { 'false' }
+        default { throw 'Unexpected Azure operation' }
+    }
+}
+function terraform {
+    ConvertTo-Json -InputObject @($args) -Compress | Add-Content calls.jsonl
+    $global:LASTEXITCODE = 0
+    if ($args -contains 'init') {
+        $backendFile = 'infrastructure\terraform\bootstrap\backend_override.tf'
+        & $env:HC_REAL_TERRAFORM fmt -check -no-color $backendFile
+        if ($LASTEXITCODE -ne 0) { throw 'Generated backend is not valid formatted HCL' }
+    }
+    $output = @($args | Where-Object { $_ -like '-out=*' })
+    if ($output.Count) { Set-Content $output[0].Substring(5) 'test saved plan' }
+    if ($args -contains 'show' -or $args -contains 'output') { '{}' }
+}
+function python { $global:LASTEXITCODE = 0 }
+& $env:HC_SCRIPT -Phase Plan -Module bootstrap
+if ($env:HC_PHASE -eq 'Apply') { & $env:HC_SCRIPT -Phase Apply -Module bootstrap }
+"""
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-Command", harness],
+        cwd=tmp_path,
+        env=os.environ
+        | {
+            "BUILD_SOURCEBRANCH": "refs/heads/main",
+            "BUILD_SOURCEVERSION": "reviewed-commit",
+            "idToken": "test-token",
+            "servicePrincipalId": "test-client",
+            "tenantId": "35acf02c-4b87-4ae6-9221-ff5cafd430b4",
+            "PLAN_DIRECTORY": str(tmp_path / "plan"),
+            "AGENT_TEMPDIRECTORY": str(tmp_path),
+            "VARIABLES_FILE": str(inputs),
+            "HC_SCRIPT": str(script),
+            "HC_PHASE": phase,
+            "HC_REAL_TERRAFORM": terraform,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    plan = next(call for call in calls if "plan" in call)
+    assert "-input=false" in plan and any(arg.startswith("-out=") for arg in plan)
+    assert (tmp_path / "plan" / "reviewed.plan.txt").is_file()
+    assert any("show" in call and "-no-color" in call for call in calls)
+    if phase == "Apply":
+        assert any("apply" in call and "-input=false" in call for call in calls)
+        assert any(
+            "-migrate-state" in call and "-backend-config=key=healthcare-bootstrap.tfstate" in call
+            for call in calls
+        )
 
 
 def release(tmp_path):
