@@ -81,7 +81,8 @@ if ($Module -ne 'bootstrap') {
 }
 if ($Module -eq 'bootstrap') {
     $backend = if ($stateMode -eq 'initial-local') { 'local' } else { 'azurerm' }
-    "terraform { backend `"$backend`" {} }" | Set-Content (Join-Path $moduleDirectory 'backend_override.tf')
+    @("terraform {", "  backend `"$backend`" {}", "}") |
+        Set-Content (Join-Path $moduleDirectory 'backend_override.tf')
 }
 if ($stateMode -eq 'initial-local') {
     Invoke-Tf @('init', '-input=false', '-lockfile=readonly')
@@ -93,6 +94,8 @@ if ($Phase -eq 'Plan') {
     Invoke-Tf @('plan', '-input=false', '-lock-timeout=5m', "-var-file=$variablesFile", "-out=$planFile")
     & terraform "-chdir=$moduleDirectory" show -json $planFile | Set-Content (Join-Path $planDirectory 'reviewed.plan.json')
     if ($LASTEXITCODE -ne 0) { throw 'Plan rendering failed.' }
+    & terraform "-chdir=$moduleDirectory" show -no-color $planFile | Set-Content (Join-Path $planDirectory 'reviewed.plan.txt')
+    if ($LASTEXITCODE -ne 0) { throw 'Readable plan rendering failed.' }
     python scripts\cicd\delivery.py plan-check "$planDirectory\reviewed.plan.json" --layer $Module
     if ($LASTEXITCODE -ne 0) { throw 'Plan contains unapproved deletion/replacement.' }
     @{
@@ -106,7 +109,8 @@ if ($Phase -eq 'Plan') {
 } else {
     Invoke-Tf @('apply', '-input=false', '-lock-timeout=5m', $planFile)
     if ($stateMode -eq 'initial-local') {
-        'terraform { backend "azurerm" {} }' | Set-Content (Join-Path $moduleDirectory 'backend_override.tf')
+        @('terraform {', '  backend "azurerm" {}', '}') |
+            Set-Content (Join-Path $moduleDirectory 'backend_override.tf')
         $migrated = $false
         for ($attempt = 0; $attempt -lt 20; $attempt++) {
             & terraform "-chdir=$moduleDirectory" init -input=false -migrate-state -force-copy @backendArguments
